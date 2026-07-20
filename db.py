@@ -1,173 +1,142 @@
-import json
 import os
-import urllib.error
-import urllib.parse
-import urllib.request
-from datetime import datetime, timezone
+import sqlite3
 
 from env import load_env
 
 load_env()
 
-SUPABASE_URL = os.environ.get("SUPABASE_URL", "").rstrip("/")
-SUPABASE_SERVICE_ROLE_KEY = os.environ.get("SUPABASE_SERVICE_ROLE_KEY", "")
+DB_FILE = os.environ.get("DB_FILE", "todo.db")
 
-REST_URL = f"{SUPABASE_URL}/rest/v1"
-
-
-class SupabaseError(RuntimeError):
-    pass
-
-
-class _Session:
-    def close(self):
-        pass
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS tasks (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  title TEXT NOT NULL,
+  description TEXT,
+  is_done INTEGER NOT NULL DEFAULT 0,
+  due_date TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE TABLE IF NOT EXISTS tags (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL UNIQUE
+);
+CREATE TABLE IF NOT EXISTS task_tags (
+  task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+  tag_id INTEGER NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
+  PRIMARY KEY (task_id, tag_id)
+);
+"""
 
 
 def get_connection():
-    return _Session()
-
-
-def _request(method, path, params=None, body=None, prefer=None):
-    query = f"?{urllib.parse.urlencode(params)}" if params else ""
-    url = f"{REST_URL}/{path}{query}"
-    headers = {
-        "apikey": SUPABASE_SERVICE_ROLE_KEY,
-        "Authorization": f"Bearer {SUPABASE_SERVICE_ROLE_KEY}",
-        "Content-Type": "application/json",
-    }
-    if prefer:
-        headers["Prefer"] = prefer
-    data = json.dumps(body).encode("utf-8") if body is not None else None
-    req = urllib.request.Request(url, data=data, headers=headers, method=method)
-    try:
-        with urllib.request.urlopen(req) as resp:
-            raw = resp.read()
-    except urllib.error.HTTPError as e:
-        detail = e.read().decode("utf-8", "ignore")
-        raise SupabaseError(f"{method} {path} -> {e.code}: {detail}") from e
-    if not raw:
-        return []
-    return json.loads(raw)
+    conn = sqlite3.connect(DB_FILE)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    return conn
 
 
 def init_db():
-    if not SUPABASE_URL or not SUPABASE_SERVICE_ROLE_KEY:
-        raise RuntimeError(
-            "SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY가 .env에 설정되지 않았습니다."
-        )
+    conn = get_connection()
     try:
-        _request("GET", "tasks", params={"select": "id", "limit": "1"})
-    except SupabaseError as e:
-        raise RuntimeError(
-            f"Supabase 연결 확인 실패: {e}\n"
-            "supabase/schema.sql을 Supabase SQL Editor에서 실행했는지, "
-            ".env의 SUPABASE_URL/SUPABASE_SERVICE_ROLE_KEY가 올바른지 확인하세요."
-        ) from e
+        conn.executescript(SCHEMA)
+        conn.commit()
+    finally:
+        conn.close()
 
 
-def _row_to_task(row):
-    tags = sorted(
-        tt["tags"]["name"]
-        for tt in (row.get("task_tags") or [])
-        if tt.get("tags")
-    )
+def _row_to_task(conn, row):
+    tags = [
+        r["name"]
+        for r in conn.execute(
+            "SELECT t.name FROM tags t JOIN task_tags tt ON tt.tag_id = t.id "
+            "WHERE tt.task_id = ? ORDER BY t.name",
+            (row["id"],),
+        )
+    ]
     return {
         "id": row["id"],
         "title": row["title"],
-        "description": row.get("description"),
+        "description": row["description"],
         "is_done": bool(row["is_done"]),
-        "due_date": row.get("due_date"),
-        "created_at": row.get("created_at"),
-        "updated_at": row.get("updated_at"),
+        "due_date": row["due_date"],
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
         "tags": tags,
     }
 
 
 def list_tasks(conn):
-    rows = _request(
-        "GET",
-        "tasks",
-        params={
-            "select": "*,task_tags(tags(name))",
-            "order": "is_done.asc,due_date.asc.nullslast,id.asc",
-        },
-    )
-    return [_row_to_task(r) for r in rows]
+    rows = conn.execute(
+        "SELECT * FROM tasks ORDER BY is_done ASC, "
+        "(due_date IS NULL) ASC, due_date ASC, id ASC"
+    ).fetchall()
+    return [_row_to_task(conn, r) for r in rows]
 
 
 def get_task(conn, task_id):
-    rows = _request(
-        "GET",
-        "tasks",
-        params={"id": f"eq.{task_id}", "select": "*,task_tags(tags(name))"},
-    )
-    return _row_to_task(rows[0]) if rows else None
+    row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    return _row_to_task(conn, row) if row else None
 
 
-def _get_or_create_tag_id(name):
+def _get_or_create_tag_id(conn, name):
     name = name.strip()
-    rows = _request(
-        "POST",
-        "tags",
-        params={"on_conflict": "name"},
-        body={"name": name},
-        prefer="resolution=merge-duplicates,return=representation",
-    )
-    return rows[0]["id"]
+    row = conn.execute("SELECT id FROM tags WHERE name = ?", (name,)).fetchone()
+    if row:
+        return row["id"]
+    cur = conn.execute("INSERT INTO tags (name) VALUES (?)", (name,))
+    return cur.lastrowid
 
 
-def _set_task_tags(task_id, tag_names):
-    _request("DELETE", "task_tags", params={"task_id": f"eq.{task_id}"})
+def _set_task_tags(conn, task_id, tag_names):
+    conn.execute("DELETE FROM task_tags WHERE task_id = ?", (task_id,))
     seen = set()
     for name in tag_names or []:
-        name = (name or "").strip()
+        name = name.strip()
         if not name or name in seen:
             continue
         seen.add(name)
-        tag_id = _get_or_create_tag_id(name)
-        _request(
-            "POST",
-            "task_tags",
-            body={"task_id": task_id, "tag_id": tag_id},
-            prefer="resolution=ignore-duplicates",
+        tag_id = _get_or_create_tag_id(conn, name)
+        conn.execute(
+            "INSERT OR IGNORE INTO task_tags (task_id, tag_id) VALUES (?, ?)",
+            (task_id, tag_id),
         )
 
 
 def create_task(conn, title, description=None, due_date=None, tags=None):
-    rows = _request(
-        "POST",
-        "tasks",
-        body={"title": title, "description": description, "due_date": due_date},
-        prefer="return=representation",
+    cur = conn.execute(
+        "INSERT INTO tasks (title, description, due_date) VALUES (?, ?, ?)",
+        (title, description, due_date),
     )
-    task_id = rows[0]["id"]
-    _set_task_tags(task_id, tags)
+    task_id = cur.lastrowid
+    _set_task_tags(conn, task_id, tags)
+    conn.commit()
     return get_task(conn, task_id)
 
 
 def update_task(conn, task_id, fields):
     if get_task(conn, task_id) is None:
         return None
-    patch = {}
+    columns = []
+    values = []
     for key in ("title", "description", "due_date"):
         if key in fields:
-            patch[key] = fields[key]
+            columns.append(f"{key} = ?")
+            values.append(fields[key])
     if "is_done" in fields:
-        patch["is_done"] = bool(fields["is_done"])
-    if patch:
-        patch["updated_at"] = datetime.now(timezone.utc).isoformat()
-        _request("PATCH", "tasks", params={"id": f"eq.{task_id}"}, body=patch)
+        columns.append("is_done = ?")
+        values.append(1 if fields["is_done"] else 0)
+    if columns:
+        columns.append("updated_at = datetime('now')")
+        values.append(task_id)
+        conn.execute(f"UPDATE tasks SET {', '.join(columns)} WHERE id = ?", values)
     if "tags" in fields:
-        _set_task_tags(task_id, fields["tags"])
+        _set_task_tags(conn, task_id, fields["tags"])
+    conn.commit()
     return get_task(conn, task_id)
 
 
 def delete_task(conn, task_id):
-    rows = _request(
-        "DELETE",
-        "tasks",
-        params={"id": f"eq.{task_id}"},
-        prefer="return=representation",
-    )
-    return len(rows) > 0
+    cur = conn.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
+    conn.commit()
+    return cur.rowcount > 0
